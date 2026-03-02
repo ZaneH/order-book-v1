@@ -3,14 +3,13 @@
 #include <cassert>
 #include <expected/expected.hpp>
 #include <iterator>
-#include <map>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 
 namespace order_book_v1 {
 OrderBook::OrderBook(std::ostream* log_dst) : log_(EventLog{log_dst}) {}
 
+// NOTE: Potential optimization: Emit events using a lock-free data structure
 void OrderBook::EmitLimitOrderEvent(const Order& order) {
   if (log_.dst_stream() == nullptr) return;
   log_.AppendEvent(AddLimitOrderEvent{

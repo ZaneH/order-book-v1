@@ -78,3 +78,6 @@ perf.data*
 /flamegraph.svg
 /callgrind.out.*
 /heaptrack*
+
+# Conan
+CMakeUserPresets.json

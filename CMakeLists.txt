@@ -11,6 +11,7 @@ set(PROJECT_NAME
 )
 
 project(${PROJECT_NAME} LANGUAGES C CXX)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_executable(clob_cli
   src/main.cc
@@ -106,7 +107,31 @@ target_link_options(project_defaults
   $<$<CONFIG:Debug>:${SAN_FLAGS}>
 )
 
-target_link_libraries(clob_cli PRIVATE project_defaults tl_expected orderbook)
-target_link_libraries(orderbook PRIVATE project_defaults tl_expected)
-target_link_libraries(orderbook_test PRIVATE project_defaults tl_expected orderbook)
-target_link_libraries(orderbook_benchmark PRIVATE project_defaults tl_expected orderbook)
+target_link_libraries(clob_cli
+  PRIVATE
+  project_defaults
+  tl_expected
+  orderbook
+  boost::boost
+)
+find_package(Boost)
+target_link_libraries(orderbook
+  PRIVATE
+  project_defaults
+  tl_expected
+  boost::boost
+)
+target_link_libraries(orderbook_test
+  PRIVATE
+  project_defaults
+  tl_expected
+  orderbook
+  boost::boost
+)
+target_link_libraries(orderbook_benchmark
+  PRIVATE
+  project_defaults
+  tl_expected
+  orderbook
+  boost::boost
+)

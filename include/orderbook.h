@@ -1,6 +1,7 @@
 #ifndef INCLUDE_ORDERBOOK_H_
 #define INCLUDE_ORDERBOOK_H_
 
+#include <boost/unordered/unordered_map.hpp>
 #include <cstdint>
 #include <expected/expected.hpp>
 #include <iostream>
@@ -8,7 +9,6 @@
 #include <map>
 #include <optional>
 #include <ostream>
-#include <unordered_map>
 #include <vector>
 
 #include "event_log.h"
@@ -116,7 +116,8 @@ class OrderBook {
   uint32_t order_id_ = 0;
   uint32_t match_id_ = 0;
 
-  std::unordered_map<OrderId, Handle, StrongIdHash<OrderIdTag>> order_id_index_;
+  boost::unordered_map<OrderId, Handle, StrongIdHash<OrderIdTag>>
+      order_id_index_;
 
   MatchResult Match(OrderSide side, Price best_value, const Order& order,
                     bool is_market);
