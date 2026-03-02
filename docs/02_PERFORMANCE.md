@@ -135,7 +135,8 @@ microbenchmarks are identical. Time to see if we can do better...
 ### Boost unordered\_map
 
 Despite what I had heard, Boost's implementation is worse for my use-case. All but one benchmark saw an increase in
-runtime.
+runtime. You can benchmark it yourself on the [boost-unordered-map
+branch](https://github.com/ZaneH/order-book-v1/tree/boost-unordered-map).
 
 ```text
 2026-03-02T16:03:30-05:00

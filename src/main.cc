@@ -94,7 +94,6 @@ struct SimulationConfig {
 };
 
 void StartSimulation(const SimulationConfig& config) {
-  std::random_device dev;
   std::mt19937 rng(config.simulation_seed);
   std::uniform_int_distribution<std::mt19937::result_type> sleep_rn(
       config.min_sim_sleep, config.max_sim_sleep);
@@ -109,10 +108,12 @@ void StartSimulation(const SimulationConfig& config) {
   std::uniform_int_distribution<std::mt19937::result_type> price_rn(
       config.min_price, config.max_price);
 
+  std::ostringstream oss{};
   order_book_v1::OrderBook ob;
+
   std::ofstream log_file;
   if (config.output_path.empty()) {
-    ob = order_book_v1::OrderBook(&std::cout);
+    ob = order_book_v1::OrderBook(&oss);
   } else {
     log_file = std::ofstream(config.output_path.begin(), std::ios::binary);
     ob = order_book_v1::OrderBook(&log_file);
@@ -157,9 +158,10 @@ void StartSimulation(const SimulationConfig& config) {
       }
     }
 
-    std::cout << ob << "\n";
     std::this_thread::sleep_for(std::chrono::milliseconds(sleep_rn(rng)));
   }
+
+  std::cout << ob << "\n";
 }
 
 int StartReplay(std::string_view& input_path) {
