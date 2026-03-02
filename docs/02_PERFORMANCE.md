@@ -124,15 +124,45 @@ functions (e.g. `AddLimit(...)`) are quite hard to spot now.
 
 ![Reduced logging](./images/replay-reduce-logging-fg.svg)
 
-The implementation of this change also enables the library consumer to
-ignore the logged events entirely. Doing so significantly reduces noise
-in the flame graph:
+The implementation of this change also enables the library consumer to ignore the logged events entirely. Doing so
+significantly reduces noise in the flame graph:
 
 ![Remove logging](./images/replay-remove-logging-fg.svg)
 
-As nice as this is, it only improves the performance in situations where
-logging is sent to the terminal. The microbenchmarks are identical. Time
-to see if we can do better...
+As nice as this is, it only improves the performance in situations where logging is sent to the terminal. The
+microbenchmarks are identical. Time to see if we can do better...
+
+### Boost unordered\_map
+
+Despite what I had heard, Boost's implementation is worse for my use-case. All but one benchmark saw an increase in
+runtime.
+
+```text
+2026-03-02T16:03:30-05:00
+Running ./build/Release/orderbook_benchmark
+Run on (16 X 3647.48 MHz CPU s)
+CPU Caches:
+  L1 Data 32 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 512 KiB (x8)
+  L3 Unified 32768 KiB (x1)
+Load Average: 0.33, 0.46, 0.21
+--------------------------------------------------------------------------------------------------
+Benchmark                                        Time             CPU   Iterations UserCounters...
+--------------------------------------------------------------------------------------------------
+BM_AddLimit_Resting/5/10                      1402 ns         1396 ns       506742 reject_rate=0 trades_per_op=0
+BM_AddLimit_Resting/20/20                     5806 ns         5796 ns       119967 reject_rate=0 trades_per_op=0
+BM_AddLimit_CrossingImmediateFill/5/10        1385 ns         1381 ns       505151 trades_per_op=1
+BM_AddLimit_CrossingImmediateFill/20/20       5696 ns         5678 ns       123260 trades_per_op=1
+BM_AddMarket_FullFill/5/10                    1346 ns         1339 ns       523810 reject_rate=0 trades_per_op=1
+BM_AddMarket_FullFill/20/20                   5642 ns         5619 ns       124519 reject_rate=0 trades_per_op=1
+BM_AddMarket_PartialFill                       750 ns          754 ns       928216 remaining_qty_per_op=6 trades_per_op=1
+BM_AddMarket_EmptyReject                       660 ns          666 ns      1050501 reject_rate=1
+BM_Cancel_Hit/5/10                            1272 ns         1262 ns       554451 success_rate=1
+BM_Cancel_Hit/20/20                           5546 ns         5525 ns       126374 success_rate=1
+BM_Cancel_Miss/5/10                           1283 ns         1277 ns       547545 miss_rate=1
+BM_Cancel_Miss/20/20                          5484 ns         5469 ns       127909 miss_rate=1
+```
 
 <!-- ### Allocations -->
 <!-- ### Cache Misses -->
