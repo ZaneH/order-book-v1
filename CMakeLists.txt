@@ -23,6 +23,8 @@ add_library(orderbook
   src/types.cc
 )
 
+set_property(TARGET orderbook PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+
 include(FetchContent)
 FetchContent_Declare(
   googletest

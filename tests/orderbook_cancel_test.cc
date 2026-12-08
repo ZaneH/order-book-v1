@@ -43,6 +43,23 @@ TEST_F(OrderBookTest, CancelOnlyOrder) {
   EXPECT_EQ(ob_.DepthAt(OrderSide::kBuy, Price{1}), Quantity{0});
 }
 
+TEST(OrderBook, CancelAcrossIndexGrowthAndProbeClusters) {
+  OrderBook book;
+  std::vector<OrderId> ids;
+  for (uint32_t i = 0; i < 4096; ++i) {
+    auto result = book.AddLimit(UserId{i}, OrderSide::kBuy, Price{10 + (i % 64)},
+                                Quantity{1}, TimeInForce::kGoodTillCancel);
+    ASSERT_TRUE(result);
+    ids.push_back(result->order_id);
+  }
+  // Remove every third order, opening backward-shift gaps across many grows.
+  for (size_t i = 0; i < ids.size(); i += 3) EXPECT_TRUE(book.Cancel(ids[i]));
+  for (size_t i = 0; i < ids.size(); ++i) {
+    EXPECT_EQ(book.Cancel(ids[i]), i % 3 != 0);
+  }
+  EXPECT_FALSE(book.BestBid());
+}
+
 TEST_F(OrderBookTest, CancelFullyTradedOrderFails) {
   // Arrange
   auto b1 = AddLimitOk(UserId{0}, OrderSide::kBuy, Price{10}, Quantity{10},

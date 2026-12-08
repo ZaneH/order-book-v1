@@ -11,6 +11,51 @@
 namespace order_book_v1 {
 OrderBook::OrderBook(std::ostream* log_dst) : log_(EventLog{log_dst}) {}
 
+OrderBook::OrderBook(const OrderBook& other)
+    : order_id_(other.order_id_), match_id_(other.match_id_), log_(other.log_) {
+  for (const auto& [price, level] : other.bids_) {
+    for (OrderNode* node = level.head; node != nullptr; node = node->next)
+      AddOrderToBook(OrderSide::kBuy, &bids_, price,
+                     node->value.ToOrder(other.RestingSide(node->value), price));
+  }
+  for (const auto& [price, level] : other.asks_) {
+    for (OrderNode* node = level.head; node != nullptr; node = node->next)
+      AddOrderToBook(OrderSide::kSell, &asks_, price,
+                     node->value.ToOrder(other.RestingSide(node->value), price));
+  }
+}
+
+OrderBook& OrderBook::operator=(const OrderBook& other) {
+  if (this != &other) {
+    OrderBook copy(other);
+    *this = std::move(copy);
+  }
+  return *this;
+}
+
+OrderBook& OrderBook::operator=(OrderBook&& other) noexcept {
+  using std::swap;
+  swap(order_pool_, other.order_pool_);
+  swap(bids_, other.bids_);
+  swap(asks_, other.asks_);
+  swap(order_id_, other.order_id_);
+  swap(match_id_, other.match_id_);
+  swap(order_id_index_, other.order_id_index_);
+  swap(duplicate_sides_, other.duplicate_sides_);
+  swap(log_, other.log_);
+  return *this;
+}
+
+OrderSide OrderBook::RestingSide(const RestingOrder& order) const {
+  if (duplicate_sides_) {
+    auto it = duplicate_sides_->find(&order);
+    if (it != duplicate_sides_->end()) return it->second;
+  }
+  auto it = order_id_index_->find(order.id);
+  assert(it != order_id_index_->end());
+  return it->first.side;
+}
+
 void OrderBook::EmitLimitOrderEvent(const Order& order) {
   if (log_.dst_stream() == nullptr) return;
   log_.AppendEvent(AddLimitOrderEvent{
@@ -53,27 +98,60 @@ std::optional<Price> OrderBook::BestAsk() const {
   return asks_.begin()->first;
 }
 
-void OrderBook::AddOrderToBook(OrderSide side, BookSide* book_side, Price value,
+OrderNode* OrderBook::AllocateNode(const Order& order) {
+  return std::pmr::polymorphic_allocator<OrderNode>{order_pool_.get()}
+      .new_object<OrderNode>(OrderNode{nullptr, nullptr, RestingOrder{order}});
+}
+
+void OrderBook::DeallocateNode(OrderNode* node) {
+  std::pmr::polymorphic_allocator<OrderNode>{order_pool_.get()}.delete_object(node);
+}
+
+void OrderBook::RemoveOrder(Level& level, OrderNode* node) {
+  level.Unlink(node);
+  if (duplicate_sides_) duplicate_sides_->erase(&node->value);
+  DeallocateNode(node);
+}
+
+void OrderBook::AddOrderToBook(OrderSide, BookSide* book_side, Price value,
                                const Order& order) {
-  auto [level_it, inserted] = book_side->try_emplace(
-      value, Level{.aggregate_qty = Quantity{0}, .orders = {}});
+  if (!order_pool_) {
+    order_pool_ = std::make_unique<OrderNodePool>();
+    // Rebind empty moved-from maps instead of using their former owner's pool.
+    bids_ = BookSide{BookSide::allocator_type{order_pool_.get()}};
+    asks_ = BookSide{BookSide::allocator_type{order_pool_.get()}};
+  }
+  if (!order_id_index_)
+    order_id_index_ = std::make_unique<OrderIndex>(order_pool_.get());
+  auto [level_it, inserted] = book_side->try_emplace(value);
 
   Level& level = level_it->second;
-
-  level.orders.emplace_back(order);
-  auto order_it = std::prev(level.orders.end());
-
+  OrderNode* node = nullptr;
+  try {
+    node = AllocateNode(order);
+    level.PushBack(node);
+    auto [handle_it, indexed] = order_id_index_->emplace(
+        IndexedOrderId{order.id, order.side},
+        Handle{.level_it = level_it, .order_it = node});
+    if (!indexed) {
+      if (!duplicate_sides_) duplicate_sides_ = std::make_unique<DuplicateSides>();
+      duplicate_sides_->emplace(&node->value, order.side);
+    }
+  } catch (...) {
+    if (node != nullptr) {
+      level.Unlink(node);
+      DeallocateNode(node);
+    }
+    if (inserted) book_side->erase(level_it);
+    throw;
+  }
   level.aggregate_qty += order.qty;
-
-  order_id_index_.emplace(
-      order.id,
-      Handle{.side = side, .level_it = level_it, .order_it = order_it});
 }
 
 // Fills against the front order in level, updates book and trade log
 void OrderBook::Reduce(Level& level, Quantity& unfilled_qty, const Order& order,
-                       std::vector<Trade>& trades) {
-  Order& first_in_level = level.orders.front();
+                       Price price, std::vector<Trade>& trades) {
+  RestingOrder& first_in_level = level.head->value;
   Quantity fill_amount =
       first_in_level.qty < unfilled_qty ? first_in_level.qty : unfilled_qty;
 
@@ -87,54 +165,52 @@ void OrderBook::Reduce(Level& level, Quantity& unfilled_qty, const Order& order,
       .match_id = MatchId{++match_id_},
       .order_id = order.id,
       .qty = fill_amount,
-      .price = first_in_level.price.value(),
+      .price = price,
   });
 
   if (first_in_level.qty == Quantity{0}) {
-    Handle& handle = order_id_index_.at(first_in_level.id);
-    auto order_it = handle.order_it;
-    order_id_index_.erase(first_in_level.id);
-    level.orders.erase(order_it);
+    auto* node = order_id_index_->at(first_in_level.id).order_it;
+    order_id_index_->erase(first_in_level.id);
+    RemoveOrder(level, node);
   }
 }
 
-MatchResult OrderBook::Match(OrderSide side, Price best_price,
-                             const Order& order, bool is_market) {
+template <bool IsMarket>
+MatchResult OrderBook::Match(OrderSide side, const Order& order) {
   std::vector<Trade> trades{};
   std::optional<Order> unfilled{};
 
   BookSide* other_side = (side == OrderSide::kBuy) ? &asks_ : &bids_;
 
   Quantity unfilled_qty = order.qty;
-  Level* level = &other_side->at(best_price);
+  auto level_it = side == OrderSide::kBuy ? other_side->begin()
+                                          : std::prev(other_side->end());
 
   while (unfilled_qty > Quantity{0}) {
-    if (!other_side->contains(best_price)) {
-      auto next_best = (side == OrderSide::kBuy) ? BestAsk() : BestBid();
-      bool will_accept = (side == OrderSide::kBuy) ? next_best <= order.price
-                                                   : next_best >= order.price;
-      if ((is_market || will_accept) && next_best.has_value()) {
-        level = &other_side->at(next_best.value());
-
-        Reduce(*level, unfilled_qty, order, trades);
-        if (level->orders.empty()) {
-          other_side->erase(next_best.value());
-        }
-        continue;
-      } else {
-        unfilled = order;
-        unfilled->qty = unfilled_qty;
-        break;
-      }
+    if (level_it == other_side->end() ||
+        (!IsMarket && (side == OrderSide::kBuy
+                            ? level_it->first > order.price.value()
+                            : level_it->first < order.price.value()))) {
+      unfilled = order;
+      unfilled->qty = unfilled_qty;
+      break;
     }
 
-    Reduce(*level, unfilled_qty, order, trades);
-    if (level->orders.empty()) {
-      other_side->erase(best_price);
+    Level& level = level_it->second;
+    Reduce(level, unfilled_qty, order, level_it->first, trades);
+    if (level.empty()) {
+      if (side == OrderSide::kBuy) {
+        level_it = other_side->erase(level_it);
+      } else {
+        auto exhausted = level_it;
+        level_it = level_it == other_side->begin() ? other_side->end()
+                                                  : std::prev(level_it);
+        other_side->erase(exhausted);
+      }
     }
   }
 
-  return MatchResult{.trades = trades,
+  return MatchResult{.trades = std::move(trades),
                      .unfilled = unfilled,
                      .filled_all = unfilled_qty == Quantity{0}};
 }
@@ -157,10 +233,8 @@ AddResult OrderBook::AddMarket(UserId user_id, OrderSide side, Quantity qty) {
   }
 
   MatchResult cross_match{};
-  if (side == OrderSide::kBuy) {
-    cross_match = Match(side, best_value.value(), order, true);
-  } else if (side == OrderSide::kSell) {
-    cross_match = Match(side, best_value.value(), order, true);
+  if (side == OrderSide::kBuy || side == OrderSide::kSell) {
+    cross_match = Match<true>(side, order);
   }
 
   if (cross_match.unfilled.has_value()) {
@@ -168,7 +242,7 @@ AddResult OrderBook::AddMarket(UserId user_id, OrderSide side, Quantity qty) {
     return AddResultPayload{
         .order_id = order.id,
         .status = OrderStatus::kPartialFill,
-        .immediate_trades = cross_match.trades,
+        .immediate_trades = std::move(cross_match.trades),
         .remaining_qty = cross_match.unfilled->qty,
     };
   } else if (cross_match.filled_all) {
@@ -176,7 +250,7 @@ AddResult OrderBook::AddMarket(UserId user_id, OrderSide side, Quantity qty) {
     return AddResultPayload{
         .order_id = order.id,
         .status = OrderStatus::kImmediateFill,
-        .immediate_trades = cross_match.trades,
+        .immediate_trades = std::move(cross_match.trades),
         .remaining_qty = Quantity{0},
     };
   }
@@ -213,10 +287,10 @@ AddResult OrderBook::AddLimit(UserId user_id, OrderSide side, Price price,
   MatchResult cross_match{};
   if (side == OrderSide::kBuy && best_value.has_value() &&
       order.price >= best_value.value()) {
-    cross_match = Match(side, best_value.value(), order, false);
+    cross_match = Match<false>(side, order);
   } else if (side == OrderSide::kSell && best_value.has_value() &&
              order.price <= best_value.value()) {
-    cross_match = Match(side, best_value.value(), order, false);
+    cross_match = Match<false>(side, order);
   }
 
   bool discard_remainder = tif == TimeInForce::kImmediateOrCancel;
@@ -228,7 +302,7 @@ AddResult OrderBook::AddLimit(UserId user_id, OrderSide side, Price price,
     return AddResultPayload{
         .order_id = order.id,
         .status = OrderStatus::kPartialFill,
-        .immediate_trades = cross_match.trades,
+        .immediate_trades = std::move(cross_match.trades),
         .remaining_qty =
             discard_remainder ? Quantity{0} : cross_match.unfilled->qty,
     };
@@ -237,7 +311,7 @@ AddResult OrderBook::AddLimit(UserId user_id, OrderSide side, Price price,
     return AddResultPayload{
         .order_id = order.id,
         .status = OrderStatus::kImmediateFill,
-        .immediate_trades = cross_match.trades,
+        .immediate_trades = std::move(cross_match.trades),
         .remaining_qty = Quantity{0},
     };
   }
@@ -261,22 +335,23 @@ AddResult OrderBook::AddLimit(UserId user_id, OrderSide side, Price price,
 
 bool OrderBook::Cancel(OrderId id) {
   EmitCancelEvent(id);
-  auto handle_it = order_id_index_.find(id);
-  if (handle_it == order_id_index_.end()) {
+  if (!order_id_index_) return false;
+  auto handle_it = order_id_index_->find(id);
+  if (handle_it == order_id_index_->end()) {
     return false;
   }
   Handle& handle = handle_it->second;
-  auto& level_it = handle.level_it;
+  auto level_it = handle.level_it;
   Level& level = level_it->second;
 
-  level.aggregate_qty -= handle.order_it->qty;
-  level.orders.erase(handle.order_it);
-  if (level.orders.empty()) {
-    BookSide* book_side = (handle.side == OrderSide::kBuy) ? &bids_ : &asks_;
+  const OrderSide side = handle_it->first.side;
+  level.aggregate_qty -= handle.order_it->value.qty;
+  RemoveOrder(level, handle.order_it);
+  if (level.empty()) {
+    BookSide* book_side = (side == OrderSide::kBuy) ? &bids_ : &asks_;
     book_side->erase(level_it);
   }
-
-  order_id_index_.erase(handle_it);
+  order_id_index_->erase(handle_it);
 #ifndef NDEBUG
   Verify();
 #endif
@@ -289,15 +364,15 @@ FixedWidth OrderBook::ToHash() {
   BookSide const& asks = asks_;
   FixedWidth seed = HASH_SEED;
 
-  for (auto [price, level] : bids) {
-    for (auto order : level.orders) {
-      HashOrder(seed, order);
+  for (const auto& [price, level] : bids) {
+    for (OrderNode* node = level.head; node != nullptr; node = node->next) {
+      HashOrder(seed, node->value.ToOrder(RestingSide(node->value), price));
     }
     HashCombine(seed, level.aggregate_qty.v);
   }
-  for (auto [price, level] : asks) {
-    for (auto order : level.orders) {
-      HashOrder(seed, order);
+  for (const auto& [price, level] : asks) {
+    for (OrderNode* node = level.head; node != nullptr; node = node->next) {
+      HashOrder(seed, node->value.ToOrder(RestingSide(node->value), price));
     }
     HashCombine(seed, level.aggregate_qty.v);
   }
@@ -306,25 +381,29 @@ FixedWidth OrderBook::ToHash() {
 }
 
 #ifndef NDEBUG
-void VerifyAggregateQtyPerLevel(BookSide book_side) {
+void VerifyAggregateQtyPerLevel(const BookSide& book_side) {
   for (auto const& [price, level] : book_side) {
     Quantity level_qty_sum{};
 
-    for (auto const& order : level.orders) {
-      level_qty_sum += order.qty;
+    OrderNode* previous = nullptr;
+    for (OrderNode* node = level.head; node != nullptr; node = node->next) {
+      assert(node->prev == previous);
+      previous = node;
+      level_qty_sum += node->value.qty;
     }
 
+    assert(previous == level.tail);
     assert(level.aggregate_qty == level_qty_sum);
-    assert(!level.orders.empty());
+    assert(!level.empty());
   }
 }
 
-void VerifyNoEmptyLevelsOrEmptyOrders(BookSide book_side) {
+void VerifyNoEmptyLevelsOrEmptyOrders(const BookSide& book_side) {
   for (auto const& [price, level] : book_side) {
-    assert(!level.orders.empty());
+    assert(!level.empty());
 
-    for (auto const order : level.orders) {
-      assert(order.qty != Quantity{0});
+    for (OrderNode* node = level.head; node != nullptr; node = node->next) {
+      assert(node->value.qty != Quantity{0});
     }
   }
 }
